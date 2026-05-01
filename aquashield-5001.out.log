@@ -1,0 +1,1284 @@
+"""
+Smart Community Health Monitoring and Early Warning System
+for Water-Borne Diseases in Rural Northeast India
+Backend: Flask REST API
+
+Modules:
+  1. Smart Alerts Engine — WHO threshold detection, ack/resolve, escalation
+  3. Citizen Engagement  — Report tracking, photo upload, public safety board
+  4. Health Response      — Interventions, resource inventory, district comparison
+"""
+
+from flask import Flask, render_template, jsonify, request, send_from_directory, session, redirect, url_for
+from flask_cors import CORS
+from functools import wraps
+from werkzeug.utils import secure_filename
+import json
+import random
+import math
+import os
+import uuid
+from datetime import datetime, timedelta
+import threading
+import time
+
+app = Flask(__name__)
+app.secret_key = 'super_secret_key_for_demo'
+CORS(app)
+
+def requires_role(*roles):
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            if 'role' not in session:
+                return redirect(url_for('login'))
+            if session['role'] not in roles:
+                if request.path.startswith('/api/'):
+                    return jsonify({"error": "Access Denied: Insufficient permissions"}), 403
+                return "Access Denied: You do not have permission to view this page.", 403
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
+# ─────────────────────────────────────────────────────────────
+#  Configuration
+# ─────────────────────────────────────────────────────────────
+
+UPLOAD_FOLDER = os.path.join(app.static_folder, 'uploads', 'reports')
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024  # 8MB total
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def normalize_optional_number(value, default=""):
+    if value in (None, ""):
+        return default
+    try:
+        number = float(value)
+        if number.is_integer():
+            return str(int(number))
+        return str(round(number, 1))
+    except (TypeError, ValueError):
+        return default
+
+def report_risk_for_district(district):
+    if not district:
+        return ""
+    district_text = str(district).strip().lower()
+    match = next(
+        (
+            d for d in DISTRICTS
+            if d["id"].lower() == district_text or d["name"].lower() == district_text
+        ),
+        None
+    )
+    if not match:
+        return ""
+    return str(get_sensor_reading(match["id"])["risk_score"])
+
+def add_report_history(report, title, notes=""):
+    try:
+        actor = session.get("email") or session.get("role") or "system"
+    except RuntimeError:
+        actor = "system"
+    report.setdefault("history", []).append({
+        "title": title,
+        "notes": notes,
+        "status": report.get("status", "Received"),
+        "timestamp": datetime.now().isoformat(),
+        "actor": actor,
+    })
+
+# ─────────────────────────────────────────────────────────────
+#  WHO Thresholds (Module 1)
+# ─────────────────────────────────────────────────────────────
+
+WHO_THRESHOLDS = {
+    "ph":        {"min": 6.5, "max": 8.5,  "unit": "pH",       "label": "pH Level"},
+    "turbidity": {"max": 4,                "unit": "NTU",      "label": "Turbidity"},
+    "coliform":  {"max": 0,                "unit": "CFU/100mL","label": "Coliform Bacteria"},
+    "tds":       {"max": 500,              "unit": "mg/L",     "label": "Total Dissolved Solids"},
+    "nitrate":   {"max": 10,               "unit": "mg/L",     "label": "Nitrate"},
+    "do_level":  {"min": 6,                "unit": "mg/L",     "label": "Dissolved Oxygen"},
+}
+
+ESCALATION_LADDER = [
+    "Block Medical Officer (MO)",
+    "District Health Officer (DHO)",
+    "Chief Medical Officer (CMO)",
+    "State Health Secretary",
+]
+
+# Demo: 2 min instead of 2 hours for escalation
+ESCALATION_INTERVAL_SECONDS = 120
+
+# ─────────────────────────────────────────────────────────────
+#  In-Memory Data Stores
+# ─────────────────────────────────────────────────────────────
+
+alerts_store = []           # Module 1: alert records
+alert_escalations = []      # Module 1: escalation audit log
+reports_store = []           # Module 3: community reports
+interventions_store = []     # Module 4: intervention log
+users_store = [
+    {"email": "admin@aquashield.in", "role": "admin", "name": "System Admin"},
+    {"email": "analyst@aquashield.in", "role": "analyst", "name": "Data Analyst"},
+    {"email": "field@aquashield.in", "role": "officer", "name": "Field Officer", "district_id": "TIN"},
+    {"email": "officer@aquashield.in", "role": "officer", "name": "Field Officer", "district_id": "TIN"}
+]
+
+resources_store = []
+for idx, district in enumerate(["DIB", "JOR", "NAG", "SIB", "TIN", "GOA", "KAR", "CAC", "KAM", "LKH"]):
+    resources_store.extend([
+        {"id": f"RES-1{idx}", "name": "Electrolytes kits", "category": "medical", "total_stock": 5000, "deployed": 1200, "unit": "packets", "updated_at": datetime.now().isoformat(), "district_id": district},
+        {"id": f"RES-2{idx}", "name": "Chlorine Tablets", "category": "water", "total_stock": 10000, "deployed": 4500, "unit": "tablets", "updated_at": datetime.now().isoformat(), "district_id": district},
+    ])
+
+# ─────────────────────────────────────────────────────────────
+#  Simulated Sensor / Database Layer
+# ─────────────────────────────────────────────────────────────
+
+DISTRICTS = [
+    {"id": "DIB", "name": "Dibrugarh",    "lat": 27.48, "lon": 94.91},
+    {"id": "JOR", "name": "Jorhat",       "lat": 26.75, "lon": 94.20},
+    {"id": "NAG", "name": "Nagaon",       "lat": 26.35, "lon": 92.69},
+    {"id": "SIB", "name": "Sibsagar",     "lat": 26.98, "lon": 94.64},
+    {"id": "TIN", "name": "Tinsukia",     "lat": 27.49, "lon": 95.35},
+    {"id": "GOA", "name": "Goalpara",     "lat": 26.17, "lon": 90.62},
+    {"id": "KAR", "name": "Karbi Anglong","lat": 25.99, "lon": 93.17},
+    {"id": "CAC", "name": "Cachar",       "lat": 24.83, "lon": 92.76},
+    {"id": "KAM", "name": "Kamrup",       "lat": 26.14, "lon": 91.74},
+    {"id": "LKH", "name": "Lakhimpur",    "lat": 27.23, "lon": 94.10},
+]
+
+WATER_SOURCES = ["River", "Borewell", "Open Well", "Pond", "Rainwater Harvesting"]
+DISEASES = ["Cholera", "Typhoid", "Dysentery", "Hepatitis A", "Diarrhea", "Giardiasis"]
+
+district_health_store = {
+    d["id"]: {
+        "cases_last_7_days": None,
+        "updated_at": None,
+        "updated_by": None,
+    }
+    for d in DISTRICTS
+}
+
+def risk_score(ph, turbidity, tds, coliform, nitrate, do_level):
+    score = 0
+    # pH: ideal 6.5–8.5
+    if ph < 6.5 or ph > 8.5: score += 20
+    elif ph < 6.8 or ph > 8.2: score += 10
+    # Turbidity NTU: <1 safe, <4 acceptable
+    if turbidity > 10: score += 25
+    elif turbidity > 4:  score += 15
+    elif turbidity > 1:  score += 5
+    # TDS mg/L: <500 safe
+    if tds > 1000: score += 20
+    elif tds > 500:  score += 10
+    # Coliform CFU/100mL: 0 safe
+    if coliform > 100: score += 30
+    elif coliform > 10:  score += 20
+    elif coliform > 0:   score += 10
+    # Nitrate mg/L: <10 safe
+    if nitrate > 50: score += 20
+    elif nitrate > 10: score += 10
+    # DO mg/L: >6 good
+    if do_level < 4:  score += 15
+    elif do_level < 6: score += 7
+    return min(score, 100)
+
+def get_alert_level(score):
+    if score >= 70: return "CRITICAL", "#E24B4A"
+    if score >= 45: return "HIGH",     "#BA7517"
+    if score >= 20: return "MODERATE", "#3B6D11"
+    return "SAFE", "#1D9E75"
+
+def generate_sensor_reading(district_id, seed_offset=0):
+    random.seed(hash(district_id + str(seed_offset)) % 10000)
+    base = random.random()
+    ph         = round(random.gauss(7.1 + base * 1.5, 0.4), 2)
+    turbidity  = round(abs(random.gauss(2.5 + base * 8, 1.5)), 2)
+    tds        = round(random.gauss(320 + base * 600, 80))
+    coliform   = round(abs(random.gauss(base * 80, 15)))
+    nitrate    = round(random.gauss(5 + base * 40, 3), 1)
+    do_level   = round(random.gauss(7 - base * 3, 0.6), 2)
+    ph         = max(4.0, min(10.0, ph))
+    turbidity  = max(0.1, turbidity)
+    tds        = max(50, min(2000, tds))
+    coliform   = max(0, coliform)
+    nitrate    = max(0.1, nitrate)
+    do_level   = max(1.0, min(14.0, do_level))
+    score      = risk_score(ph, turbidity, tds, coliform, nitrate, do_level)
+    level, color = get_alert_level(score)
+    source = random.choice(WATER_SOURCES)
+    return {
+        "ph": ph,
+        "turbidity": turbidity,
+        "tds": tds,
+        "coliform": coliform,
+        "nitrate": nitrate,
+        "do_level": do_level,
+        "risk_score": score,
+        "alert_level": level,
+        "alert_color": color,
+        "source_type": source,
+        "timestamp": datetime.now().isoformat()
+    }
+
+def generate_disease_cases(district_id, days=30):
+    records = []
+    random.seed(hash(district_id) % 9999)
+    base_risk = random.random()
+    for i in range(days):
+        date = (datetime.now() - timedelta(days=days - i)).strftime("%Y-%m-%d")
+        for disease in DISEASES:
+            count = max(0, int(random.gauss(base_risk * 12 + 1, 2)))
+            if count > 0:
+                records.append({"date": date, "disease": disease, "cases": count})
+    return records
+
+def current_cases_last_7_days(district_id):
+    override = district_health_store.get(district_id, {}).get("cases_last_7_days")
+    if override is not None:
+        return int(override)
+    cases = generate_disease_cases(district_id)
+    cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+    return sum(r["cases"] for r in cases if r["date"] >= cutoff)
+
+def get_sensor_reading(district_id, seed_offset=0):
+    reading = generate_sensor_reading(district_id, seed_offset)
+    if seed_offset == 0:
+        cases = current_cases_last_7_days(district_id)
+        case_risk = min(100, cases * 3)
+        adjusted_score = int(round((reading["risk_score"] * 0.45) + (case_risk * 0.55)))
+        level, color = get_alert_level(adjusted_score)
+        reading["base_risk_score"] = reading["risk_score"]
+        reading["risk_score"] = adjusted_score
+        reading["alert_level"] = level
+        reading["alert_color"] = color
+        reading["cases_last_7_days"] = cases
+    return reading
+
+def get_disease_cases(district_id, days=30):
+    override = district_health_store.get(district_id, {}).get("cases_last_7_days")
+    if override is None:
+        return generate_disease_cases(district_id, days)
+
+    records = [
+        r for r in generate_disease_cases(district_id, days)
+        if r["date"] < (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+    ]
+    total = int(override)
+    if total <= 0:
+        return records
+
+    random.seed(hash(district_id + "case_override") % 9999)
+    weights = [random.randint(1, 5) for _ in DISEASES]
+    weight_total = sum(weights)
+    remaining = total
+    generated = []
+    for day in range(7):
+        date = (datetime.now() - timedelta(days=6 - day)).strftime("%Y-%m-%d")
+        day_total = total // 7 + (1 if day < total % 7 else 0)
+        for idx, disease in enumerate(DISEASES):
+            if idx == len(DISEASES) - 1:
+                count = max(0, day_total - sum(x["cases"] for x in generated if x["date"] == date))
+            else:
+                count = round(day_total * weights[idx] / weight_total)
+            remaining -= count
+            if count > 0:
+                generated.append({"date": date, "disease": disease, "cases": count})
+    return records + generated
+
+def district_health_summary(district):
+    reading = get_sensor_reading(district["id"])
+    return {
+        **district,
+        **reading,
+        "cases_last_7_days": current_cases_last_7_days(district["id"]),
+        "updated_at": district_health_store[district["id"]]["updated_at"],
+        "updated_by": district_health_store[district["id"]]["updated_by"],
+    }
+
+# ─────────────────────────────────────────────────────────────
+#  Module 1: Threshold Checking & Auto-Trigger
+# ─────────────────────────────────────────────────────────────
+
+def check_thresholds(district_id, district_name, reading):
+    """Check reading against WHO thresholds, auto-create alerts."""
+    breaches = []
+    for param, limits in WHO_THRESHOLDS.items():
+        value = reading.get(param)
+        if value is None:
+            continue
+        breached = False
+        threshold_val = None
+        if "max" in limits and value > limits["max"]:
+            breached = True
+            threshold_val = f">{limits['max']} {limits['unit']}"
+        if "min" in limits and value < limits["min"]:
+            breached = True
+            threshold_val = f"<{limits['min']} {limits['unit']}"
+
+        if breached:
+            # Dedup: skip if unresolved alert exists for same district+param
+            existing = next(
+                (a for a in alerts_store
+                 if a["district_id"] == district_id
+                 and a["parameter"] == param
+                 and a["resolved_at"] is None),
+                None
+            )
+            if not existing:
+                alert = {
+                    "id": f"ALT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}",
+                    "district_id": district_id,
+                    "district_name": district_name,
+                    "parameter": param,
+                    "parameter_label": limits.get("label", param),
+                    "value": value,
+                    "threshold": threshold_val,
+                    "alert_level": reading["alert_level"],
+                    "risk_score": reading["risk_score"],
+                    "created_at": datetime.now().isoformat(),
+                    "acknowledged_at": None,
+                    "acknowledged_by": None,
+                    "resolved_at": None,
+                    "resolved_by": None,
+                    "escalation_level": 0,
+                    "escalated_to": None,
+                }
+                alerts_store.append(alert)
+                breaches.append(alert)
+    return breaches
+
+def run_threshold_scan():
+    """Scan all districts once to seed initial alerts."""
+    for d in DISTRICTS:
+        reading = get_sensor_reading(d["id"])
+        check_thresholds(d["id"], d["name"], reading)
+
+# ─────────────────────────────────────────────────────────────
+#  Module 1: Escalation Scheduler
+# ─────────────────────────────────────────────────────────────
+
+def escalation_worker():
+    """Background thread: escalate unacknowledged CRITICAL alerts."""
+    while True:
+        time.sleep(60)  # check every 60 seconds
+        now = datetime.now()
+        for alert in alerts_store:
+            if alert["resolved_at"] is not None:
+                continue
+            if alert["acknowledged_at"] is not None:
+                continue
+            if alert["alert_level"] != "CRITICAL":
+                continue
+
+            created = datetime.fromisoformat(alert["created_at"])
+            age_seconds = (now - created).total_seconds()
+
+            # Escalate every ESCALATION_INTERVAL_SECONDS
+            expected_level = min(
+                int(age_seconds // ESCALATION_INTERVAL_SECONDS),
+                len(ESCALATION_LADDER) - 1
+            )
+
+            if expected_level > alert["escalation_level"]:
+                alert["escalation_level"] = expected_level
+                alert["escalated_to"] = ESCALATION_LADDER[expected_level]
+                esc_record = {
+                    "id": f"ESC-{uuid.uuid4().hex[:8]}",
+                    "alert_id": alert["id"],
+                    "district_id": alert["district_id"],
+                    "escalated_to": ESCALATION_LADDER[expected_level],
+                    "escalation_level": expected_level,
+                    "escalated_at": now.isoformat(),
+                    "message": f"CRITICAL alert for {alert['parameter_label']} in {alert['district_name']} escalated to {ESCALATION_LADDER[expected_level]}"
+                }
+                alert_escalations.append(esc_record)
+                print(f"[ESCALATION] {esc_record['message']}")
+
+# ─────────────────────────────────────────────────────────────
+#  ML-Lite: Simple outbreak predictor
+# ─────────────────────────────────────────────────────────────
+
+def predict_outbreak_probability(risk_score_val, rainfall_mm, population_density, previous_cases):
+    """Simple logistic-style probability estimate (no sklearn needed)."""
+    x = (
+        0.04 * risk_score_val
+        + 0.01 * rainfall_mm
+        + 0.001 * population_density
+        + 0.05 * previous_cases
+        - 3.5
+    )
+    prob = 1 / (1 + math.exp(-x))
+    return round(prob * 100, 1)
+
+# ─────────────────────────────────────────────────────────────
+#  Routes — Pages
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    if 'role' in session:
+        role = session['role']
+        if role == 'admin':
+            return redirect(url_for('admin_dashboard'))
+        elif role == 'analyst':
+            return redirect(url_for('analyst_dashboard'))
+        elif role == 'officer':
+            return redirect(url_for('officer_dashboard'))
+        elif role == 'public':
+            return redirect(url_for('public_safety'))
+    return redirect(url_for('login'))
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        role = (request.form.get("role") or "").strip()
+        email = (request.form.get("email") or "").strip()
+        public_name = (request.form.get("public_name") or "").strip()
+        if role == 'public' and (not public_name or not email):
+            return render_template(
+                "login.html",
+                error="Please enter your name and email to open the public portal."
+            )
+        session['role'] = role
+        session['email'] = email
+        session['name'] = public_name if role == 'public' else email
+        if role == 'officer':
+            user = next((u for u in users_store if u.get('email') == email), None)
+            if user and user.get('district_id'):
+                session['district_id'] = user['district_id']
+            else:
+                session['district_id'] = DISTRICTS[0]['id']
+        
+        if role == 'admin':
+            return redirect(url_for('admin_dashboard'))
+        elif role == 'analyst':
+            return redirect(url_for('analyst_dashboard'))
+        elif role == 'officer':
+            return redirect(url_for('officer_dashboard'))
+        elif role == 'public':
+            return redirect(url_for('public_safety'))
+        else:
+            return redirect(url_for('login'))
+    return render_template("login.html")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+@app.route("/admin/dashboard")
+@requires_role('admin')
+def admin_dashboard():
+    return render_template("admin_dashboard.html")
+
+@app.route("/analyst/dashboard")
+@requires_role('analyst')
+def analyst_dashboard():
+    return render_template("analyst_dashboard.html")
+
+@app.route("/officer/dashboard")
+@requires_role('admin', 'officer')
+def officer_dashboard():
+    district_id = session.get('district_id', DISTRICTS[0]['id'])
+    d = next((x for x in DISTRICTS if x["id"] == district_id), DISTRICTS[0])
+    return render_template("officer_dashboard.html", district=d)
+
+@app.route("/public/safety")
+def public_safety():
+    """Module 3: Public-facing safety notice board (zero-JS, shareable)."""
+    district_data = []
+    for d in DISTRICTS:
+        reading = get_sensor_reading(d["id"])
+        advice = get_one_line_advice(reading)
+        district_data.append({
+            **d,
+            **reading,
+            "advice": advice,
+        })
+    return render_template("public_safety.html",
+                           districts=district_data,
+                           public_name=session.get("name", "Public User"),
+                           public_email=session.get("email", "Not signed in"),
+                           updated_at=datetime.now().strftime("%d %b %Y, %I:%M %p IST"))
+
+# ─────────────────────────────────────────────────────────────
+#  Routes — Core API
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/districts")
+@requires_role('admin', 'analyst', 'officer')
+def api_districts():
+    data = []
+    # Role-based filtering
+    allowed_districts = DISTRICTS
+    if session.get('role') == 'officer':
+        allowed_districts = [d for d in DISTRICTS if d['id'] == session.get('district_id')]
+
+    for d in allowed_districts:
+        reading = get_sensor_reading(d["id"])
+        check_thresholds(d["id"], d["name"], reading)
+        data.append({**d, **reading})
+    return jsonify({"districts": data, "timestamp": datetime.now().isoformat()})
+
+@app.route("/api/district/<district_id>")
+def api_district_detail(district_id):
+    d = next((x for x in DISTRICTS if x["id"] == district_id), None)
+    if not d:
+        return jsonify({"error": "District not found"}), 404
+    reading = get_sensor_reading(district_id)
+    cases   = get_disease_cases(district_id)
+    random.seed(hash(district_id) % 8888)
+    rainfall     = round(random.gauss(180, 40), 1)
+    pop_density  = random.randint(80, 600)
+    prev_cases   = sum(r["cases"] for r in cases[-7:])
+    outbreak_prob = predict_outbreak_probability(
+        reading["risk_score"], rainfall, pop_density, prev_cases
+    )
+    return jsonify({
+        "district": d,
+        "sensor": reading,
+        "disease_cases": cases,
+        "rainfall_mm": rainfall,
+        "population_density": pop_density,
+        "outbreak_probability": outbreak_prob,
+        "recommendations": get_recommendations(reading),
+    })
+
+@app.route("/api/area-cases", methods=["GET"])
+@requires_role('admin', 'analyst')
+def api_area_cases():
+    """Editable analyst view of district cases and derived risk levels."""
+    areas = []
+    for d in DISTRICTS:
+        item = district_health_summary(d)
+        item["risk_band"] = (
+            "HIGH" if item["risk_score"] >= 45
+            else "MEDIUM" if item["risk_score"] >= 20
+            else "LOW"
+        )
+        areas.append(item)
+    return jsonify({"areas": areas, "timestamp": datetime.now().isoformat()})
+
+@app.route("/api/area-cases/<district_id>", methods=["PUT"])
+@requires_role('admin', 'analyst')
+def api_area_cases_update(district_id):
+    """Analyst updates recent cases; risk is recalculated for the whole site."""
+    district = next((d for d in DISTRICTS if d["id"] == district_id), None)
+    if not district:
+        return jsonify({"error": "District not found"}), 404
+
+    data = request.get_json() or {}
+    try:
+        cases = int(data.get("cases_last_7_days"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "cases_last_7_days must be a number"}), 400
+    if cases < 0:
+        return jsonify({"error": "Cases cannot be negative"}), 400
+
+    district_health_store[district_id]["cases_last_7_days"] = cases
+    district_health_store[district_id]["updated_at"] = datetime.now().isoformat()
+    district_health_store[district_id]["updated_by"] = session.get("email", "analyst")
+
+    item = district_health_summary(district)
+    item["risk_band"] = (
+        "HIGH" if item["risk_score"] >= 45
+        else "MEDIUM" if item["risk_score"] >= 20
+        else "LOW"
+    )
+    return jsonify({"status": "updated", "area": item})
+
+@app.route("/api/water-quality/history/<district_id>")
+def api_wq_history(district_id):
+    history = []
+    for i in range(30):
+        reading = get_sensor_reading(district_id, seed_offset=i)
+        history.append({
+            "date": (datetime.now() - timedelta(days=30 - i)).strftime("%Y-%m-%d"),
+            **reading
+        })
+    return jsonify({"history": history})
+
+@app.route("/api/disease-trends")
+def api_disease_trends():
+    all_cases = {}
+    for d in DISTRICTS:
+        cases = get_disease_cases(d["id"])
+        for rec in cases:
+            key = rec["date"] + "|" + rec["disease"]
+            all_cases[key] = all_cases.get(key, 0) + rec["cases"]
+    trend = {}
+    for key, count in all_cases.items():
+        date, disease = key.split("|")
+        if disease not in trend:
+            trend[disease] = {}
+        trend[disease][date] = trend[disease].get(date, 0) + count
+    return jsonify({"trends": trend})
+
+@app.route("/api/summary")
+@requires_role('admin', 'analyst', 'officer')
+def api_summary():
+    total_critical = sum(
+        1 for d in DISTRICTS
+        if get_sensor_reading(d["id"])["alert_level"] == "CRITICAL"
+    )
+    total_high = sum(
+        1 for d in DISTRICTS
+        if get_sensor_reading(d["id"])["alert_level"] == "HIGH"
+    )
+    total_cases_7d = sum(
+        current_cases_last_7_days(d["id"])
+        for d in DISTRICTS
+    )
+    avg_risk = round(
+        sum(get_sensor_reading(d["id"])["risk_score"] for d in DISTRICTS) / len(DISTRICTS), 1
+    )
+    unresolved_alerts = sum(1 for a in alerts_store if a["resolved_at"] is None)
+    return jsonify({
+        "total_districts": len(DISTRICTS),
+        "critical_zones": total_critical,
+        "high_risk_zones": total_high,
+        "cases_last_7_days": total_cases_7d,
+        "avg_risk_score": avg_risk,
+        "unresolved_alerts": unresolved_alerts,
+        "last_updated": datetime.now().isoformat()
+    })
+
+# ─────────────────────────────────────────────────────────────
+#  Module 1: Alert API Routes
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/alerts")
+@requires_role('admin', 'analyst', 'officer')
+def api_alerts():
+    """Return only unresolved alerts, sorted by severity."""
+    unresolved = [a for a in alerts_store if a["resolved_at"] is None]
+    if session.get('role') == 'officer':
+        unresolved = [a for a in unresolved if a["district_id"] == session.get('district_id')]
+    
+    unresolved.sort(key=lambda x: (x["alert_level"] != "CRITICAL", x["alert_level"] != "HIGH", -x["risk_score"]))
+    return jsonify({"alerts": unresolved, "count": len(unresolved)})
+
+@app.route("/api/alerts/trigger", methods=["POST"])
+def api_alert_trigger():
+    """Manually trigger a threshold breach alert."""
+    data = request.get_json()
+    if not data:
+        return jsonify({"error": "JSON payload required"}), 400
+
+    district_id = data.get("district_id")
+    d = next((x for x in DISTRICTS if x["id"] == district_id), None)
+    if not d:
+        return jsonify({"error": "District not found"}), 404
+
+    alert = {
+        "id": f"ALT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}",
+        "district_id": district_id,
+        "district_name": d["name"],
+        "parameter": data.get("parameter", "unknown"),
+        "parameter_label": WHO_THRESHOLDS.get(data.get("parameter", ""), {}).get("label", data.get("parameter", "Unknown")),
+        "value": data.get("value", 0),
+        "threshold": data.get("threshold", "N/A"),
+        "alert_level": data.get("alert_level", "HIGH"),
+        "risk_score": data.get("risk_score", 50),
+        "created_at": datetime.now().isoformat(),
+        "acknowledged_at": None,
+        "acknowledged_by": None,
+        "resolved_at": None,
+        "resolved_by": None,
+        "escalation_level": 0,
+        "escalated_to": None,
+    }
+    alerts_store.append(alert)
+    return jsonify({"status": "triggered", "alert": alert}), 201
+
+@app.route("/api/alerts/history")
+def api_alerts_history():
+    """Return resolved alerts with optional filters."""
+    district = request.args.get("district")
+    date_from = request.args.get("date_from")
+
+    resolved = [a for a in alerts_store if a["resolved_at"] is not None]
+
+    if district:
+        resolved = [a for a in resolved if a["district_id"] == district]
+    if date_from:
+        resolved = [a for a in resolved if a["resolved_at"] >= date_from]
+
+    resolved.sort(key=lambda x: x["resolved_at"], reverse=True)
+    return jsonify({"alerts": resolved, "count": len(resolved)})
+
+@app.route("/api/alerts/<alert_id>/acknowledge", methods=["POST"])
+@requires_role('admin', 'officer')
+def api_alert_acknowledge(alert_id):
+    """Mark an alert as acknowledged."""
+    data = request.get_json() or {}
+    alert = next((a for a in alerts_store if a["id"] == alert_id), None)
+    if not alert:
+        return jsonify({"error": "Alert not found"}), 404
+    if alert["acknowledged_at"]:
+        return jsonify({"error": "Already acknowledged"}), 400
+
+    alert["acknowledged_at"] = datetime.now().isoformat()
+    alert["acknowledged_by"] = data.get("officer_name", "Unknown Officer")
+    return jsonify({"status": "acknowledged", "alert": alert})
+
+@app.route("/api/alerts/<alert_id>/resolve", methods=["POST"])
+@requires_role('admin')
+def api_alert_resolve(alert_id):
+    """Mark an alert as resolved."""
+    data = request.get_json() or {}
+    alert = next((a for a in alerts_store if a["id"] == alert_id), None)
+    if not alert:
+        return jsonify({"error": "Alert not found"}), 404
+    if alert["resolved_at"]:
+        return jsonify({"error": "Already resolved"}), 400
+
+    alert["resolved_at"] = datetime.now().isoformat()
+    alert["resolved_by"] = data.get("officer_name", "Unknown Officer")
+    if not alert["acknowledged_at"]:
+        alert["acknowledged_at"] = alert["resolved_at"]
+        alert["acknowledged_by"] = alert["resolved_by"]
+    return jsonify({"status": "resolved", "alert": alert})
+
+@app.route("/api/alerts/escalations")
+def api_alert_escalations():
+    """Return escalation audit log."""
+    return jsonify({"escalations": alert_escalations, "count": len(alert_escalations)})
+
+# ─────────────────────────────────────────────────────────────
+#  Module 3: Report API Routes
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/report", methods=["POST"])
+def api_report():
+    """Submit a community report with optional photo evidence."""
+    report_id = f"RPT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}"
+
+    # Handle JSON, multipart/form-data, and normal browser form posts.
+    if request.form:
+        district = request.form.get("district", "")
+        report_type = request.form.get("type", "")
+        location = request.form.get("location", "")
+        count = request.form.get("count", "")
+        report_risk_score = request.form.get("risk_score", "")
+        description = request.form.get("description", "")
+    else:
+        data = request.get_json(silent=True) or {}
+        district = data.get("district", "")
+        report_type = data.get("type", "")
+        location = data.get("location", "")
+        count = data.get("count", "")
+        report_risk_score = data.get("risk_score", "")
+        description = data.get("description", "")
+
+    count = normalize_optional_number(count)
+    report_risk_score = normalize_optional_number(report_risk_score, report_risk_for_district(district))
+
+    # Save photos
+    photo_paths = []
+    if request.files:
+        report_upload_dir = os.path.join(UPLOAD_FOLDER, report_id)
+        os.makedirs(report_upload_dir, exist_ok=True)
+        files = request.files.getlist("photos")
+        for i, file in enumerate(files[:3]):  # max 3
+            if file and file.filename and allowed_file(file.filename):
+                filename = secure_filename(file.filename)
+                filepath = os.path.join(report_upload_dir, f"{i+1}_{filename}")
+                file.save(filepath)
+                # Store relative path for serving
+                rel_path = f"/static/uploads/reports/{report_id}/{i+1}_{filename}"
+                photo_paths.append({
+                    "id": f"PHT-{uuid.uuid4().hex[:6]}",
+                    "file_path": rel_path,
+                    "uploaded_at": datetime.now().isoformat()
+                })
+
+    report = {
+        "report_id": report_id,
+        "district": district,
+        "type": report_type,
+        "location": location,
+        "count": count,
+        "risk_score": report_risk_score,
+        "description": description,
+        "submitted_by_role": session.get("role", "public"),
+        "submitted_by_email": session.get("email"),
+        "status": "Received",
+        "submitted_at": datetime.now().isoformat(),
+        "reviewed_at": None,
+        "action_taken": None,
+        "action_notes": None,
+        "photos": photo_paths,
+        "history": [],
+    }
+    add_report_history(
+        report,
+        "Report submitted",
+        f"People affected: {count or 'Not provided'}; Risk score: {report_risk_score or 'Not available'}"
+    )
+    reports_store.append(report)
+
+    # Auto-advance some older reports for demo variety
+    _auto_advance_reports()
+
+    return jsonify({
+        "report_id": report_id,
+        "status": "submitted",
+        "message": "Community report received. Health workers notified.",
+        "photos_uploaded": len(photo_paths),
+        "timestamp": datetime.now().isoformat()
+    })
+
+@app.route("/api/report/<report_id>/status", methods=["GET"])
+def api_report_status(report_id):
+    """Track a report's status by its ID."""
+    report = next((r for r in reports_store if r["report_id"] == report_id), None)
+    if not report:
+        return jsonify({"error": "Report not found. Please check your Report ID."}), 404
+    return jsonify({
+        "report_id": report["report_id"],
+        "district": report["district"],
+        "type": report["type"],
+        "location": report["location"],
+        "count": report.get("count", ""),
+        "risk_score": report.get("risk_score", ""),
+        "status": report["status"],
+        "submitted_at": report["submitted_at"],
+        "reviewed_at": report["reviewed_at"],
+        "action_taken": report["action_taken"],
+        "action_notes": report["action_notes"],
+        "submitted_by_role": report.get("submitted_by_role", "public"),
+        "submitted_by_email": report.get("submitted_by_email"),
+        "photos": report["photos"],
+        "history": report.get("history", []),
+    })
+
+def _auto_advance_reports():
+    """Demo helper: auto-advance older reports through status stages."""
+    for r in reports_store:
+        if r["status"] == "Received" and len(reports_store) > 2:
+            age = (datetime.now() - datetime.fromisoformat(r["submitted_at"])).total_seconds()
+            if age > 30:
+                r["status"] = "Under Review"
+                r["reviewed_at"] = datetime.now().isoformat()
+                add_report_history(r, "Status changed", "Report moved to Under Review")
+            if age > 90:
+                r["status"] = "Action Taken"
+                r["action_taken"] = "Water testing team dispatched"
+                r["action_notes"] = "Field team verified contamination. Chlorination initiated at the reported location."
+                add_report_history(r, "Status changed", r["action_notes"])
+
+# ─────────────────────────────────────────────────────────────
+#  Module 4: Interventions API
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/interventions", methods=["GET"])
+def api_interventions_list():
+    """List all interventions, optionally filtered by district."""
+    district = request.args.get("district")
+    result = interventions_store
+    
+    if session.get('role') == 'officer':
+        result = [i for i in result if i["district_id"] == session.get('district_id')]
+    elif district:
+        result = [i for i in result if i["district_id"] == district]
+        
+    result_sorted = sorted(result, key=lambda x: x["started_at"], reverse=True)
+    return jsonify({"interventions": result_sorted, "count": len(result_sorted)})
+
+@app.route("/api/interventions", methods=["POST"])
+@requires_role('admin', 'officer')
+def api_interventions_create():
+    """Log a new intervention."""
+    data = request.get_json()
+    if not data:
+        return jsonify({"error": "JSON payload required"}), 400
+
+    district_id = data.get("district_id")
+    d = next((x for x in DISTRICTS if x["id"] == district_id), None)
+
+    intervention = {
+        "id": f"INT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}",
+        "district_id": district_id,
+        "district_name": d["name"] if d else district_id,
+        "alert_id": data.get("alert_id"),
+        "intervention_type": data.get("intervention_type", "water_testing"),
+        "notes": data.get("notes", ""),
+        "officer_name": data.get("officer_name", "Unknown"),
+        "started_at": datetime.now().isoformat(),
+        "completed_at": None,
+        "outcome": "pending",
+    }
+    interventions_store.append(intervention)
+    return jsonify({"status": "created", "intervention": intervention}), 201
+
+@app.route("/api/interventions/<intervention_id>", methods=["PUT"])
+@requires_role('admin', 'officer')
+def api_interventions_update(intervention_id):
+    """Update intervention outcome/completion."""
+    data = request.get_json() or {}
+    intv = next((i for i in interventions_store if i["id"] == intervention_id), None)
+    if not intv:
+        return jsonify({"error": "Intervention not found"}), 404
+
+    if "outcome" in data:
+        intv["outcome"] = data["outcome"]
+    if "completed_at" in data:
+        intv["completed_at"] = data["completed_at"]
+    elif data.get("outcome") in ("successful", "failed"):
+        intv["completed_at"] = datetime.now().isoformat()
+    if "notes" in data:
+        intv["notes"] = data["notes"]
+
+    return jsonify({"status": "updated", "intervention": intv})
+
+# ─────────────────────────────────────────────────────────────
+#  Module 4: Resources API
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/resources")
+def api_resources():
+    """Return current resource stock levels with low-stock flags."""
+    enhanced = []
+    
+    allowed_resources = resources_store
+    if session.get('role') == 'officer':
+        allowed_resources = [r for r in resources_store if r["district_id"] == session.get('district_id')]
+
+    for r in allowed_resources:
+        ratio = r["deployed"] / r["total_stock"] if r["total_stock"] > 0 else 0
+        enhanced.append({
+            **r,
+            "available": r["total_stock"] - r["deployed"],
+            "usage_ratio": round(ratio, 2),
+            "low_stock": ratio > 0.8,
+        })
+    return jsonify({"resources": enhanced})
+
+@app.route("/api/resources", methods=["POST"])
+@requires_role('admin')
+def api_resources_create():
+    """Admin creates a new resource inventory item."""
+    data = request.get_json() or {}
+    district_id = data.get("district_id")
+    district = next((d for d in DISTRICTS if d["id"] == district_id), None)
+    if not district:
+        return jsonify({"error": "Valid district_id is required"}), 400
+
+    name = (data.get("name") or "").strip()
+    unit = (data.get("unit") or "").strip()
+    if not name or not unit:
+        return jsonify({"error": "Resource name and unit are required"}), 400
+
+    try:
+        total_stock = int(data.get("total_stock", 0))
+        deployed = int(data.get("deployed", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Stock values must be numbers"}), 400
+    if total_stock < 0 or deployed < 0 or deployed > total_stock:
+        return jsonify({"error": "Stock values must be non-negative and deployed cannot exceed total"}), 400
+
+    resource = {
+        "id": data.get("id") or f"RES-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}",
+        "name": name,
+        "category": data.get("category", "general"),
+        "total_stock": total_stock,
+        "deployed": deployed,
+        "unit": unit,
+        "updated_at": datetime.now().isoformat(),
+        "district_id": district_id,
+    }
+    if any(r["id"] == resource["id"] for r in resources_store):
+        return jsonify({"error": "Resource ID already exists"}), 409
+
+    resources_store.append(resource)
+    return jsonify({"status": "created", "resource": resource}), 201
+
+@app.route("/api/resources/update", methods=["POST"])
+@requires_role('admin')
+def api_resources_update():
+    """Admin updates resource stock levels."""
+    data = request.get_json()
+    if not data:
+        return jsonify({"error": "JSON payload required"}), 400
+
+    res_id = data.get("id")
+    resource = next((r for r in resources_store if r["id"] == res_id), None)
+    if not resource:
+        return jsonify({"error": "Resource not found"}), 404
+
+    if "total_stock" in data:
+        resource["total_stock"] = data["total_stock"]
+    if "deployed" in data:
+        resource["deployed"] = data["deployed"]
+    resource["updated_at"] = datetime.now().isoformat()
+    return jsonify({"status": "updated", "resource": resource})
+
+@app.route("/api/resources/<resource_id>", methods=["PUT"])
+@requires_role('admin')
+def api_resources_update_item(resource_id):
+    """Admin updates a resource inventory item."""
+    data = request.get_json() or {}
+    resource = next((r for r in resources_store if r["id"] == resource_id), None)
+    if not resource:
+        return jsonify({"error": "Resource not found"}), 404
+
+    if "district_id" in data:
+        if not any(d["id"] == data["district_id"] for d in DISTRICTS):
+            return jsonify({"error": "Valid district_id is required"}), 400
+        resource["district_id"] = data["district_id"]
+    for key in ("name", "category", "unit"):
+        if key in data and str(data[key]).strip():
+            resource[key] = str(data[key]).strip()
+    for key in ("total_stock", "deployed"):
+        if key in data:
+            try:
+                resource[key] = int(data[key])
+            except (TypeError, ValueError):
+                return jsonify({"error": "Stock values must be numbers"}), 400
+    if resource["total_stock"] < 0 or resource["deployed"] < 0 or resource["deployed"] > resource["total_stock"]:
+        return jsonify({"error": "Stock values must be non-negative and deployed cannot exceed total"}), 400
+
+    resource["updated_at"] = datetime.now().isoformat()
+    return jsonify({"status": "updated", "resource": resource})
+
+@app.route("/api/resources/<resource_id>", methods=["DELETE"])
+@requires_role('admin')
+def api_resources_delete_item(resource_id):
+    """Admin deletes a resource inventory item."""
+    index = next((i for i, r in enumerate(resources_store) if r["id"] == resource_id), None)
+    if index is None:
+        return jsonify({"error": "Resource not found"}), 404
+    resource = resources_store.pop(index)
+    return jsonify({"status": "deleted", "resource": resource})
+
+# ─────────────────────────────────────────────────────────────
+#  Module 4: District Comparison API
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/compare")
+def api_compare():
+    """Side-by-side comparison of two districts."""
+    d1_id = request.args.get("d1")
+    d2_id = request.args.get("d2")
+    if not d1_id or not d2_id:
+        return jsonify({"error": "Both d1 and d2 query params required"}), 400
+
+    d1 = next((x for x in DISTRICTS if x["id"] == d1_id), None)
+    d2 = next((x for x in DISTRICTS if x["id"] == d2_id), None)
+    if not d1 or not d2:
+        return jsonify({"error": "District not found"}), 404
+
+    r1 = get_sensor_reading(d1_id)
+    r2 = get_sensor_reading(d2_id)
+
+    return jsonify({
+        "d1": {**d1, **r1},
+        "d2": {**d2, **r2},
+        "timestamp": datetime.now().isoformat()
+    })
+
+# ─────────────────────────────────────────────────────────────
+#  Helper Functions
+# ─────────────────────────────────────────────────────────────
+
+def get_recommendations(r):
+    recs = []
+    if r["coliform"] > 10:
+        recs.append("⚠ Boil water before drinking — coliform bacteria detected.")
+    if r["turbidity"] > 4:
+        recs.append("⚠ Use cloth/sand filter to reduce turbidity before use.")
+    if r["ph"] < 6.5:
+        recs.append("⚠ Water is acidic — add lime to neutralize before drinking.")
+    if r["ph"] > 8.5:
+        recs.append("⚠ Water is alkaline — avoid for infant formula preparation.")
+    if r["nitrate"] > 10:
+        recs.append("⚠ High nitrate levels — avoid for infants under 6 months.")
+    if r["tds"] > 500:
+        recs.append("⚠ High dissolved solids — use RO filter if available.")
+    if r["do_level"] < 5:
+        recs.append("⚠ Low dissolved oxygen — possible organic contamination.")
+    if not recs:
+        recs.append("✓ Water quality is within safe limits. Continue routine monitoring.")
+    return recs
+
+def get_primary_concern(r):
+    concerns = []
+    if r["coliform"] > 10: concerns.append(("Coliform bacteria", r["coliform"]))
+    if r["turbidity"] > 4: concerns.append(("High turbidity", r["turbidity"]))
+    if r["nitrate"] > 10:  concerns.append(("Nitrate levels", r["nitrate"]))
+    if not concerns:       return "General water quality degradation"
+    return max(concerns, key=lambda x: x[1])[0]
+
+def get_one_line_advice(r):
+    """Module 3: Generate a plain-language one-liner for public safety board."""
+    if r["alert_level"] == "CRITICAL":
+        if r["coliform"] > 50:
+            return "🚫 DO NOT drink this water. Boil for at least 5 minutes or use purification tablets."
+        return "🚫 Water is unsafe. Use only boiled or packaged water until further notice."
+    if r["alert_level"] == "HIGH":
+        if r["coliform"] > 10:
+            return "⚠️ Boil water before drinking. Coliform bacteria detected above safe limits."
+        return "⚠️ Water quality is poor. Boil or filter before any use."
+    if r["alert_level"] == "MODERATE":
+        return "⚡ Water is acceptable but not ideal. Boiling recommended for infants and elderly."
+    return "✅ Water is safe to drink. Continue normal usage."
+
+# ─────────────────────────────────────────────────────────────
+#  Seed Demo Data
+# ─────────────────────────────────────────────────────────────
+
+def seed_demo_data():
+    """Seed some demo interventions and reports for display."""
+    # Seed interventions
+    demo_interventions = [
+        {"district_id": "TIN", "type": "chlorination",  "officer": "Dr. R. Sharma",    "notes": "Deployed 500 chlorine tablets at Tinsukia main water source", "outcome": "successful", "days_ago": 3},
+        {"district_id": "DIB", "type": "boil_notice",   "officer": "Dr. A. Borah",     "notes": "Boil-water advisory issued via SMS to 2,400 households",      "outcome": "successful", "days_ago": 5},
+        {"district_id": "SIB", "type": "ors_deploy",    "officer": "Nurse P. Das",     "notes": "200 ORS kits distributed at Sibsagar PHC",                   "outcome": "successful", "days_ago": 2},
+        {"district_id": "NAG", "type": "water_testing",  "officer": "Tech. M. Kalita",  "notes": "Collected 12 samples from Nagaon borewells for lab analysis", "outcome": "pending",    "days_ago": 1},
+        {"district_id": "KAR", "type": "camp",          "officer": "Dr. S. Gogoi",     "notes": "Health camp at Karbi Anglong — screened 340 villagers",       "outcome": "successful", "days_ago": 7},
+    ]
+    for di in demo_interventions:
+        interventions_store.append({
+            "id": f"INT-DEMO-{uuid.uuid4().hex[:6]}",
+            "district_id": di["district_id"],
+            "district_name": next(d["name"] for d in DISTRICTS if d["id"] == di["district_id"]),
+            "alert_id": None,
+            "intervention_type": di["type"],
+            "notes": di["notes"],
+            "officer_name": di["officer"],
+            "started_at": (datetime.now() - timedelta(days=di["days_ago"])).isoformat(),
+            "completed_at": (datetime.now() - timedelta(days=di["days_ago"] - 1)).isoformat() if di["outcome"] != "pending" else None,
+            "outcome": di["outcome"],
+        })
+
+    # Seed reports
+    demo_reports = [
+        {"district": "tinsukia",  "type": "contamination", "location": "Panitola village, near river", "status": "Action Taken", "days_ago": 4},
+        {"district": "jorhat",    "type": "smell",         "location": "Mariani town, ward 3",         "status": "Under Review", "days_ago": 2},
+        {"district": "nagaon",    "type": "illness",       "location": "Raha block, near pond",        "status": "Received",     "days_ago": 0},
+    ]
+    for dr in demo_reports:
+        rid = f"RPT-DEMO-{uuid.uuid4().hex[:4]}"
+        submitted = (datetime.now() - timedelta(days=dr["days_ago"])).isoformat()
+        report = {
+            "report_id": rid,
+            "district": dr["district"],
+            "type": dr["type"],
+            "location": dr["location"],
+            "count": str(random.randint(3, 25)),
+            "risk_score": report_risk_for_district(dr["district"]),
+            "description": f"Community report from {dr['location']}",
+            "submitted_by_role": "public",
+            "submitted_by_email": None,
+            "status": dr["status"],
+            "submitted_at": submitted,
+            "reviewed_at": (datetime.now() - timedelta(days=dr["days_ago"] - 1)).isoformat() if dr["status"] != "Received" else None,
+            "action_taken": "Water testing and chlorination deployed" if dr["status"] == "Action Taken" else None,
+            "action_notes": "Field team confirmed contamination. Source treated." if dr["status"] == "Action Taken" else None,
+            "photos": [],
+            "history": [],
+        }
+        add_report_history(report, "Report submitted", f"Demo report created for {dr['location']}")
+        if dr["status"] != "Received":
+            add_report_history(report, "Status changed", "Report moved to Under Review")
+        if dr["status"] == "Action Taken":
+            add_report_history(report, "Status changed", report["action_notes"])
+        reports_store.append(report)
+
+# ─────────────────────────────────────────────────────────────
+#  Startup
+# ─────────────────────────────────────────────────────────────
+
+@app.route("/api/users", methods=["GET"])
+@requires_role('admin')
+def api_users():
+    return jsonify({"users": users_store})
+
+@app.route("/api/users/<email>/role", methods=["POST"])
+@requires_role('admin')
+def api_update_user_role(email):
+    data = request.get_json()
+    new_role = data.get("role")
+    user = next((u for u in users_store if u["email"] == email), None)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    user["role"] = new_role
+    return jsonify({"status": "success", "user": user})
+
+@app.route("/api/reports", methods=["GET"])
+@requires_role('admin', 'analyst', 'officer')
+def api_reports_list():
+    result = reports_store
+    if session.get('role') == 'officer':
+        district_name = next((d['name'] for d in DISTRICTS if d['id'] == session.get('district_id')), "")
+        result = [r for r in result if r["district"].lower() == district_name.lower()]
+    return jsonify({"reports": result})
+
+@app.route("/api/report/<report_id>/status", methods=["PUT"])
+@requires_role('admin', 'analyst', 'officer')
+def api_report_status_update(report_id):
+    data = request.get_json()
+    report = next((r for r in reports_store if r["report_id"] == report_id), None)
+    if not report:
+        return jsonify({"error": "Report not found"}), 404
+        
+    old_status = report.get("status")
+    old_count = report.get("count", "")
+    old_risk_score = report.get("risk_score", "")
+    report["status"] = data.get("status", report["status"])
+    if "count" in data:
+        report["count"] = normalize_optional_number(data.get("count"), report.get("count", ""))
+    if "risk_score" in data:
+        report["risk_score"] = normalize_optional_number(data.get("risk_score"), report.get("risk_score", ""))
+    detail_changes = []
+    if report.get("count", "") != old_count:
+        detail_changes.append(f"People affected changed from {old_count or 'blank'} to {report.get('count') or 'blank'}")
+    if report.get("risk_score", "") != old_risk_score:
+        detail_changes.append(f"Risk score changed from {old_risk_score or 'blank'} to {report.get('risk_score') or 'blank'}")
+    if detail_changes:
+        add_report_history(report, "Report details updated", "; ".join(detail_changes))
+    if report["status"] == "Under Review":
+        report["reviewed_at"] = datetime.now().isoformat()
+    elif report["status"] == "Action Taken":
+        report["action_taken"] = "Resolved by field team"
+        report["action_notes"] = data.get("action_notes", "Issue addressed.")
+        if not report["reviewed_at"]:
+            report["reviewed_at"] = datetime.now().isoformat()
+    if report["status"] != old_status:
+        notes = data.get("action_notes") if report["status"] == "Action Taken" else f"Report moved to {report['status']}"
+        add_report_history(report, "Status changed", notes)
+            
+    return jsonify({"status": "success", "report": report})
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  AquaShield - Water Health Monitoring System")
+    print("  Rural Northeast India - SIH Project")
+    print("  Server: http://localhost:5000")
+    print("  Public Safety Board: http://localhost:5000/public/safety")
+    print("=" * 60)
+
+    # Seed demo data
+    seed_demo_data()
+
+    # Initial threshold scan to create alerts
+    run_threshold_scan()
+    print(f"  [OK] {len(alerts_store)} initial alerts generated from threshold scan")
+    print(f"  [OK] {len(interventions_store)} demo interventions seeded")
+    print(f"  [OK] {len(reports_store)} demo reports seeded")
+
+    # Start escalation background thread
+    # esc_thread = threading.Thread(target=escalation_worker, daemon=True)
+    # esc_thread.start()
+    # print("  [OK] Escalation scheduler started (60s interval)")
+
+    print("=" * 60)
+    app.run(debug=True, port=5000, threaded=True)

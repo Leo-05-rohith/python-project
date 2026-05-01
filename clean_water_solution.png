@@ -1,0 +1,133 @@
+# AquaShield — Smart Community Health Monitoring System
+## Water-Borne Disease Early Warning System for Rural Northeast India
+### Smart India Hackathon (SIH) Project
+
+---
+
+## Project Structure
+
+```
+water_health_system/
+├── app.py                        ← Flask REST API backend (main entry point)
+├── requirements.txt              ← Python dependencies
+├── templates/
+│   └── index.html                ← Full-featured web dashboard (frontend)
+├── models/
+│   └── ml_predictor.py           ← ML outbreak probability model (pure Python)
+└── utils/
+    └── sensor_simulator.py       ← IoT sensor simulation layer
+```
+
+---
+
+## Setup & Run
+
+### 1. Install dependencies
+```bash
+pip install flask flask-cors
+# Or:
+pip install -r requirements.txt
+```
+
+### 2. Start the server
+```bash
+cd water_health_system
+python app.py
+```
+
+### 3. Open the dashboard
+Visit: **http://localhost:5000**
+
+---
+
+## API Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/summary` | Overall system summary stats |
+| GET | `/api/districts` | All districts with risk scores |
+| GET | `/api/district/<id>` | Detailed district data + outbreak probability |
+| GET | `/api/water-quality/history/<id>` | 30-day sensor history |
+| GET | `/api/alerts` | Active HIGH/CRITICAL alerts |
+| GET | `/api/disease-trends` | Disease case trends (30 days) |
+| POST | `/api/report` | Submit community contamination report |
+
+---
+
+## Water Parameters Monitored
+
+| Parameter | Safe Range | Risk Indicator |
+|-----------|-----------|----------------|
+| pH | 6.5 – 8.5 | Acidic/alkaline water |
+| Turbidity | < 1 NTU | Sediment, pathogens |
+| TDS | < 500 mg/L | Dissolved minerals/salts |
+| Coliform | 0 CFU/100mL | Fecal contamination |
+| Nitrate | < 10 mg/L | Agricultural runoff |
+| Dissolved O₂ | > 6 mg/L | Organic pollution |
+
+---
+
+## Risk Score Formula
+
+```
+Risk Score (0–100) = weighted sum of parameter deviations:
+  + 30 pts  if Coliform > 100
+  + 20 pts  if Coliform 10–100
+  + 25 pts  if Turbidity > 10 NTU
+  + 20 pts  if Nitrate > 50 mg/L
+  + 20 pts  if pH outside safe range
+  + 15 pts  if TDS > 1000 mg/L
+  + 15 pts  if DO < 4 mg/L
+```
+
+Alert levels: SAFE (0–19) | MODERATE (20–44) | HIGH (45–69) | CRITICAL (70–100)
+
+---
+
+## Outbreak Probability Model
+
+Logistic regression using features:
+- Water Quality Index (WQI) from sensor readings
+- 7-day rainfall (log-transformed)
+- Population density (log-transformed)
+- Recent disease cases (last 7 days, log-transformed)
+- Seasonal factor (monsoon multiplier: 1.4–1.6x June–August)
+
+---
+
+## Districts Covered (Assam, Northeast India)
+
+Dibrugarh, Jorhat, Nagaon, Sibsagar, Tinsukia,
+Goalpara, Karbi Anglong, Cachar, Kamrup, Lakhimpur
+
+---
+
+## Features
+
+- **Real-time Dashboard** — Live risk scores, parameter readings, alert status
+- **Interactive Risk Map** — Geographic visualization of contamination hotspots
+- **Disease Trend Analytics** — 30-day case history for 6 water-borne diseases
+- **Outbreak Prediction** — ML probability score for next 14-day window
+- **Community Reporting Portal** — Submit contamination/illness reports
+- **Auto-refresh** — Dashboard updates every 30 seconds
+- **Responsive UI** — Works on desktop and mobile
+
+---
+
+## For Production Deployment
+
+1. Replace `generate_sensor_reading()` in `app.py` with real IoT sensor ingestion
+2. Add PostgreSQL/MySQL database for persistent storage
+3. Integrate Twilio SMS API for automated alert notifications
+4. Deploy on AWS EC2 / Google Cloud / Heroku
+5. Add authentication (Flask-Login) for health worker access
+6. Enable HTTPS with Let's Encrypt
+
+---
+
+## Team / SIH Details
+
+- Problem Statement: Smart Community Health Monitoring and Early Warning System
+  for Water-Borne Diseases in Rural Northeast India
+- Theme: Smart Health / Rural Technology
+- Stack: Python · Flask · Chart.js · D3.js · HTML/CSS/JS

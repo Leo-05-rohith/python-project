@@ -1,0 +1,235 @@
+"""
+ml_predictor.py
+Outbreak probability estimator for water-borne diseases.
+Uses a simple logistic regression model without sklearn (pure Python math).
+For production, replace with trained sklearn/XGBoost model.
+"""
+
+import math
+import json
+from datetime import datetime
+
+
+# ──────────────────────────────────────────────────────────────────
+#  Feature Engineering
+# ──────────────────────────────────────────────────────────────────
+
+def compute_wqi(ph, turbidity, tds, coliform, nitrate, do_level):
+    """
+    Water Quality Index (WQI) — weighted score 0–100
+    Lower is better.
+    """
+    weights = {"ph": 0.15, "turbidity": 0.20, "tds": 0.10,
+               "coliform": 0.30, "nitrate": 0.15, "do": 0.10}
+
+    def norm(val, ideal, max_val):
+        return min(1.0, abs(val - ideal) / max_val)
+
+    scores = {
+        "ph":        norm(ph, 7.0, 3.5),
+        "turbidity": norm(turbidity, 0, 15),
+        "tds":       norm(tds, 0, 1500),
+        "coliform":  norm(coliform, 0, 200),
+        "nitrate":   norm(nitrate, 0, 60),
+        "do":        norm(max(0, 10 - do_level), 0, 10),
+    }
+    wqi = sum(scores[k] * weights[k] for k in scores) * 100
+    return round(wqi, 2)
+
+
+def season_risk_factor(month: int) -> float:
+    """
+    Monsoon (June–September) significantly increases water-borne disease risk.
+    """
+    monsoon_months = {6: 1.4, 7: 1.6, 8: 1.5, 9: 1.3}
+    post_monsoon   = {10: 1.2, 11: 1.1}
+    return monsoon_months.get(month, post_monsoon.get(month, 1.0))
+
+
+# ──────────────────────────────────────────────────────────────────
+#  Logistic Regression (manually calibrated weights)
+# ──────────────────────────────────────────────────────────────────
+
+# Weights derived from domain knowledge and historical NE India outbreak data
+COEFFICIENTS = {
+    "wqi":              0.055,
+    "log_rainfall":     0.80,
+    "log_pop_density":  0.45,
+    "log_prev_cases":   0.70,
+    "season_factor":    1.10,
+    "bias":            -7.50,
+}
+
+
+def predict_outbreak_probability(
+    ph: float,
+    turbidity: float,
+    tds: float,
+    coliform: float,
+    nitrate: float,
+    do_level: float,
+    rainfall_mm: float,
+    population_density: float,
+    previous_7d_cases: int,
+    month: int = None,
+) -> dict:
+    """
+    Returns a dict with:
+      - probability (0–100 %)
+      - risk_level: 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL'
+      - dominant_factor: the feature driving the score most
+      - wqi: computed water quality index
+    """
+    if month is None:
+        month = datetime.now().month
+
+    wqi           = compute_wqi(ph, turbidity, tds, coliform, nitrate, do_level)
+    log_rain      = math.log1p(max(0, rainfall_mm))
+    log_pop       = math.log1p(max(1, population_density))
+    log_prev      = math.log1p(max(0, previous_7d_cases))
+    season        = season_risk_factor(month)
+
+    z = (
+        COEFFICIENTS["wqi"]            * wqi
+        + COEFFICIENTS["log_rainfall"] * log_rain
+        + COEFFICIENTS["log_pop_density"] * log_pop
+        + COEFFICIENTS["log_prev_cases"]  * log_prev
+        + COEFFICIENTS["season_factor"]   * season
+        + COEFFICIENTS["bias"]
+    )
+
+    prob = round(100 / (1 + math.exp(-z)), 1)
+
+    # Determine dominant factor
+    contributions = {
+        "Water Quality (WQI)":    COEFFICIENTS["wqi"] * wqi,
+        "Recent Disease Cases":   COEFFICIENTS["log_prev_cases"] * log_prev,
+        "Rainfall":               COEFFICIENTS["log_rainfall"] * log_rain,
+        "Population Density":     COEFFICIENTS["log_pop_density"] * log_pop,
+        "Seasonal Risk":          COEFFICIENTS["season_factor"] * season,
+    }
+    dominant = max(contributions, key=contributions.get)
+
+    if prob >= 70:   risk_level = "CRITICAL"
+    elif prob >= 45: risk_level = "HIGH"
+    elif prob >= 20: risk_level = "MODERATE"
+    else:            risk_level = "LOW"
+
+    return {
+        "probability": prob,
+        "risk_level": risk_level,
+        "dominant_factor": dominant,
+        "wqi": wqi,
+        "contributions": {k: round(v, 3) for k, v in contributions.items()},
+        "season": "MONSOON" if month in range(6, 10) else "DRY",
+    }
+
+
+# ──────────────────────────────────────────────────────────────────
+#  Rule-Based Early Warning
+# ──────────────────────────────────────────────────────────────────
+
+def early_warning_rules(sensor: dict) -> list:
+    """
+    Returns list of triggered rule-based alerts with severity.
+    """
+    alerts = []
+
+    if sensor.get("coliform", 0) > 100:
+        alerts.append({"rule": "Coliform_Critical", "severity": "CRITICAL",
+                        "message": "Fecal coliform > 100 CFU/100mL. Immediate boil advisory required."})
+    elif sensor.get("coliform", 0) > 10:
+        alerts.append({"rule": "Coliform_High", "severity": "HIGH",
+                        "message": "Elevated coliform detected. Issue water safety advisory."})
+
+    if sensor.get("turbidity", 0) > 10:
+        alerts.append({"rule": "Turbidity_Critical", "severity": "CRITICAL",
+                        "message": "Turbidity > 10 NTU. Water unsuitable for consumption."})
+
+    ph = sensor.get("ph", 7.0)
+    if ph < 5.5 or ph > 9.5:
+        alerts.append({"rule": "pH_Extreme", "severity": "CRITICAL",
+                        "message": f"Extreme pH {ph}. Water may contain corrosive substances."})
+    elif ph < 6.5 or ph > 8.5:
+        alerts.append({"rule": "pH_Warning", "severity": "MODERATE",
+                        "message": f"pH {ph} outside safe range (6.5–8.5)."})
+
+    if sensor.get("nitrate", 0) > 50:
+        alerts.append({"rule": "Nitrate_Critical", "severity": "CRITICAL",
+                        "message": "Nitrate > 50 mg/L. Blue baby syndrome risk for infants."})
+    elif sensor.get("nitrate", 0) > 10:
+        alerts.append({"rule": "Nitrate_High", "severity": "HIGH",
+                        "message": "Nitrate > 10 mg/L. Unsafe for infants under 6 months."})
+
+    if sensor.get("do_level", 8) < 3:
+        alerts.append({"rule": "DO_Critical", "severity": "CRITICAL",
+                        "message": "Dissolved oxygen critically low. Severe organic pollution suspected."})
+    elif sensor.get("do_level", 8) < 5:
+        alerts.append({"rule": "DO_Low", "severity": "HIGH",
+                        "message": "Low dissolved oxygen indicates organic contamination."})
+
+    if sensor.get("tds", 0) > 1000:
+        alerts.append({"rule": "TDS_High", "severity": "HIGH",
+                        "message": "TDS > 1000 mg/L. Water has excessive dissolved salts."})
+
+    return sorted(alerts, key=lambda x: ["LOW","MODERATE","HIGH","CRITICAL"].index(x["severity"]), reverse=True)
+
+
+# ──────────────────────────────────────────────────────────────────
+#  Disease Risk Classification
+# ──────────────────────────────────────────────────────────────────
+
+DISEASE_RULES = {
+    "Cholera":    {"coliform": (50, 100), "turbidity": (5, 10)},
+    "Typhoid":    {"coliform": (10, 50),  "nitrate":   (10, 20)},
+    "Dysentery":  {"coliform": (5, 10),   "turbidity": (4, 8)},
+    "Hepatitis A":{"coliform": (5, 10),   "ph":        (5.5, 6.5)},
+    "Giardiasis": {"turbidity":(4, 8),    "do_level":  (3, 5)},
+}
+
+def assess_disease_risks(sensor: dict) -> list:
+    risks = []
+    for disease, rules in DISEASE_RULES.items():
+        matched = 0
+        for param, (low, high) in rules.items():
+            val = sensor.get(param, 0)
+            if param == "ph":
+                if val < low: matched += 1
+            elif param == "do_level":
+                if val < high: matched += 1
+            elif val > low: matched += (2 if val > high else 1)
+        if matched > 0:
+            risks.append({
+                "disease": disease,
+                "risk": "HIGH" if matched >= 2 else "MODERATE",
+                "matched_factors": matched
+            })
+    return sorted(risks, key=lambda x: x["matched_factors"], reverse=True)
+
+
+# ──────────────────────────────────────────────────────────────────
+#  Self-test
+# ──────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    sensor = {
+        "ph": 6.2, "turbidity": 8.5, "tds": 620,
+        "coliform": 45, "nitrate": 18, "do_level": 4.2
+    }
+    result = predict_outbreak_probability(
+        ph=sensor["ph"], turbidity=sensor["turbidity"],
+        tds=sensor["tds"], coliform=sensor["coliform"],
+        nitrate=sensor["nitrate"], do_level=sensor["do_level"],
+        rainfall_mm=210, population_density=180,
+        previous_7d_cases=22, month=8
+    )
+    print("\n=== Outbreak Prediction ===")
+    print(json.dumps(result, indent=2))
+
+    print("\n=== Early Warning Alerts ===")
+    for a in early_warning_rules(sensor):
+        print(f"[{a['severity']}] {a['message']}")
+
+    print("\n=== Disease Risk Assessment ===")
+    for r in assess_disease_risks(sensor):
+        print(f"[{r['risk']}] {r['disease']}")
